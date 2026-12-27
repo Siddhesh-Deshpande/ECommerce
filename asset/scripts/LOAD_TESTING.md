@@ -2,13 +2,13 @@
 
 ## Research objective and deferred measurements
 
-The research objective is to compare the existing and alternative container image generation strategies under the same e-commerce workload and Kubernetes configuration. The immediate priority is to make the current load test reliably deliver its configured workload and correctly report per-phase request results, order completion times, completion coverage, and scaling behavior. Do not treat a run as a valid comparison if the load generator fails to deliver the scheduled arrivals or phase/workflow measurements are incomplete.
+The paper's primary story is image strategy → image acquisition/runtime initialization → fresh-Pod readiness → SLO-violation duration after scale-up. Request latency, end-to-end workflow latency, and resource-use results are supporting steady-state parity evidence, not the main contribution. Compare them only across repeated, matched strategy runs at equivalent rates after startup. Do not treat a run as a valid comparison if the load generator fails to deliver scheduled arrivals or phase/workflow measurements are incomplete.
 
-The report collects per-container pod CPU and memory from metrics-server, CPU throttling from Prometheus scraping each kubelet's cAdvisor endpoint, and pod/container/application readiness timestamps. Image build duration and image size remain separate measurements for the fuller image-strategy comparison.
+The report collects per-container pod CPU and memory from metrics-server, CPU throttling from Prometheus scraping each kubelet's cAdvisor endpoint, and pod/container/application readiness timestamps. When images were built with `scripts/build-images.sh`, the report also includes build duration, image size, and root filesystem layer count under `image_build`; missing build metadata is reported as missing rather than inferred.
 
 ## One-command experiment
 
-From the repository root, run `./run.sh`. It applies PostgreSQL, single-node Apache Kafka in combined KRaft mode, monitoring, and application manifests in dependency order; preserves the existing `ecomm` namespace and PostgreSQL data; idempotently ensures `coordinator_db` exists; restarts the app deployments so they pull the images tagged `latest`; resets the test baseline to one replica and applies KEDA ScaledObjects; starts the Kubernetes observer; runs k6; and writes raw data plus a report under `results/<UTC timestamp>/`.
+From the repository root, run `./run.sh`. It applies PostgreSQL, single-node Apache Kafka in combined KRaft mode, and monitoring; starts the Kubernetes observer before creating/restarting application Pods; applies application manifests and KEDA ScaledObjects; runs k6; and writes raw data plus a report under `results/<UTC timestamp>/`. It preserves the existing `ecomm` namespace and PostgreSQL data and idempotently ensures `coordinator_db` exists.
 
 The Kafka service name and port stay `kafka-service:9092`, so application, Kafka exporter, and KEDA bootstrap settings remain compatible. When migrating an existing ZooKeeper-based cluster, the script replaces the Kafka StatefulSet, removes ZooKeeper workloads/services, retains the old Kafka and ZooKeeper PVCs, and creates a fresh KRaft data PVC. Existing Kafka topic data is not migrated. This single combined broker/controller is intended for this local experiment, not high availability.
 
@@ -20,6 +20,12 @@ The k6 script measures four distinct plateaus: a 3 RPS baseline, a sustained 15 
 
 The four plateaus run through one `ramping-arrival-rate` scenario, so they share one VU pool instead of reserving a separate pool per phase. The pool is preallocated before measurement and k6 does not add VUs mid-run. Its default is calculated as `max(50, highest phase RPS × HTTP timeout × 1.2)`: at a highest phase rate of 50 RPS and a 5-second request timeout, that is 300 VUs. This is above the 250 concurrent requests implied by 50 RPS × 5 seconds, with 20% reserve. The HTTP timeout bounds a stuck iteration; requests that exceed it fail and remain visible in latency/error metrics. The one-second rate ramps fit inside the existing 30-second inter-phase gaps; requests in those gaps are tagged and reported as transition phases separately.
 
+All four application containers currently request `250m` CPU and have a `1` CPU limit (`1000m`); memory requests and limits remain `256Mi` and `512Mi`. Keep these resource settings identical across image strategies and record them with each run. This limit was raised after the 15 RPS multi-node run showed substantial per-container CPU throttling despite low node-wide CPU usage.
+
+Before each deployed experiment, `run.sh` removes the previous KEDA objects and scales any existing application Deployments to zero. It starts the observer only after those Pods are gone, then applies the selected `IMAGE_TAG`, verifies each Deployment template uses that exact tag, and creates the one-replica baseline. This prevents previous-run Pods and the manifest's default `:latest` tag from appearing in the startup ledger. The observer image uses `imagePullPolicy: Always` so a prebuilt collector tag is resolved from its registry each run.
+
+`--skip-deploy` deliberately does not create fresh baseline Pods. It verifies that the already deployed templates use the requested `IMAGE_TAG`, but its startup ledger is suitable only for Pods created by scale-up during that run; use the normal deployment path for cold-start baseline measurements.
+
 For a diagnostic run at one target rate, set `TARGET_RPS`. This selects a single profile: warm-up, gradual ramp-up, target hold, then gradual ramp-down to zero. Phase durations are configurable in seconds. Example for one 15 RPS run:
 
 ```bash
@@ -27,7 +33,7 @@ TARGET_RPS=15 WARMUP_RATE=3 WARMUP_SECONDS=120 \
 RAMP_UP_SECONDS=300 HOLD_SECONDS=300 RAMP_DOWN_SECONDS=120 ./run.sh
 ```
 
-Use a separate fresh database/Kafka state for each target-rate run. `run.sh` resets application replicas to one, but deliberately preserves PostgreSQL and Kafka persistent data. The observer records 10-second Prometheus samples for total Kafka consumer-group lag, per-partition Kafka lag, the number of lagging partitions, and the total partition count per application topic. The runner samples per-container pod CPU/memory and node CPU/memory through `kubectl top`, records PostgreSQL connections, and collects CPU throttling from Prometheus scraping kubelet cAdvisor metrics. Pod creation, container start, Spring application-ready timestamps, Kubernetes readiness, and HPA desired/current replica changes are captured separately. This single-target profile leaves the existing KEDA settings unchanged.
+Use a separate fresh database/Kafka state for each target-rate run. Before every run in the image-strategy experiment, remove all application strategy images from every worker node. The agreed cache interpretation is run-local and image-specific: the first observed pull of each service image is cold; subsequent pulls of that unchanged image in the same run are warm. Pull observations can be pooled across RPS because the target rate does not define image cache state. Preserve the node image-removal record with each run where available. `run.sh` resets application replicas to one, but deliberately preserves PostgreSQL and Kafka persistent data unless the experiment operator resets them. The observer records 10-second Prometheus samples for total Kafka consumer-group lag, per-partition Kafka lag, the number of lagging partitions, and the total partition count per application topic. The runner samples per-container pod CPU/memory and node CPU/memory through `kubectl top`, records PostgreSQL connections, and collects CPU throttling from Prometheus scraping kubelet cAdvisor metrics. Pod creation, container start, Spring application-ready timestamps, Kubernetes readiness, and HPA desired/current replica changes are captured separately. This single-target profile leaves the existing KEDA settings unchanged.
 
 The run fails k6's `dropped_iterations` threshold if it cannot start every scheduled iteration. A p95 threshold failure with zero dropped iterations means k6 delivered the configured arrivals and the service missed the 500ms latency SLO. A dropped-iteration failure means the requested load was not delivered, so compare the run's `load_generator` and per-phase arrival delivery fields before drawing service conclusions. `load-test-config.txt` records the script SHA-256 and exact VU/rate settings so a VM run can be checked against the script version.
 
@@ -53,11 +59,11 @@ PostgreSQL's connection limit is shared by all four application databases. Each 
 
 Rebuild and deploy the updated Java services and apply the Deployment manifests. The manifests use a startup probe, a liveness probe, and a readiness probe. Readiness includes Spring readiness state; the database-backed services also require a healthy database. Liveness only checks the application process, so a dependency outage does not cause restart loops. Kafka connectivity is not added to readiness in this implementation; Kafka failures show up in end-to-end completion and lag data instead.
 
-The collector uses Pod creation, container start, and Ready-condition timestamps from Kubernetes. Each service also publishes `application.ready.timestamp` at Spring's `ApplicationReadyEvent`; the observer reads it from the management port (8085) to separate container-to-Spring startup from Spring-ready-to-Pod-ready time.
+The collector uses Pod creation, container start, and Ready-condition timestamps from Kubernetes. It also watches Pod lifecycle Events (`Pulling`, `Pulled`, and `Created`) and retains their source timestamps. Each service publishes `application.main.timestamp` immediately on entry to `main()` and `application.ready.timestamp` at Spring's `ApplicationReadyEvent`; the observer reads both from the management port (8085). This separates container-to-runtime startup, Spring/application initialization, and probe-to-Pod-ready time.
 
 ## 2. Start the Kubernetes observer before the load
 
-The observer watches Pods, Deployments, KEDA ScaledObjects, and the HPAs managed by KEDA. It also reads the per-pod Spring ready timestamp. Run it inside the cluster so the pod IPs are reachable:
+The observer watches Pods, Pod lifecycle Events, Deployments, KEDA ScaledObjects, and the HPAs managed by KEDA. `run.sh` starts it before creating application Pods, so it can capture initial image pulls as well as later scale-up Pods. It also reads per-pod startup timestamps. Run it inside the cluster so the pod IPs are reachable:
 
 ```bash
 docker build -f asset/scripts/metrics-collector.Dockerfile -t load-metrics-collector:latest .
@@ -131,13 +137,30 @@ python3 asset/scripts/analyze_load_test.py \
   --slo-min-requests 30
 ```
 
-The report includes per-phase target and observed request rates, started iterations, request latency (mean, p50, p95, p99), HTTP/submission error rates, counts and terminal latency for both `COMPLETED` and `ABORTED` workflows, non-terminal workflow counts, dropped k6 iterations and VU counts, pod lifecycle percentiles, and scale-up timing per KEDA-managed HPA. SLO violations are calculated on fixed 30-second windows with at least 30 submission samples; for the default strict `<500 ms` SLO, recovery requires two consecutive eligible windows below 500 ms. Windows with too few requests are omitted rather than treated as passing. If the workflow drain reaches its timeout, the report exposes non-terminal workflows and terminal latency coverage so the measured latency population is clear.
+The report includes per-phase target and observed request rates, started iterations, request latency (mean, p50, p95, p99), HTTP/submission error rates, counts and terminal latency for both `COMPLETED` and `ABORTED` workflows, non-terminal workflow counts, dropped k6 iterations and VU counts, pod lifecycle percentiles, and scale-up timing per KEDA-managed HPA. SLO analysis groups Coordinator POST latencies into fixed 30-second windows with at least 30 requests. A window violates the default `<500 ms` p95 SLO when p95 is `>=500 ms`. An episode begins at the first violating window and ends at the first immediately following eligible good window, with recovery confirmed by two consecutive good windows. Its duration is quantized to 30-second window boundaries; the report also gives confirmation time, violating-window count, and p95 values. Missing/under-sampled windows are not treated as passing and cannot be bridged to claim recovery. Set `SLO_START_PHASE` to align windows with that k6 phase's scheduled start and exclude earlier requests; use this for the explicit spike phase. The report distinguishes `no_violation` (zero seconds), `recovered`, `unresolved` (lower bound only), and `insufficient_data`. This duration measures time p95 is actually above the SLO, not time from spike start. If the workflow drain reaches its timeout, the report exposes non-terminal workflow counts and terminal-latency coverage.
 
 The startup report separates:
 
 - Pod creation to Kubernetes Ready condition.
-- Container start to Spring `ApplicationReadyEvent`.
+- Container start to application `main()` entry (JVM/native runtime startup).
+- Application `main()` entry to Spring `ApplicationReadyEvent` (Spring/application initialization).
 - Spring ready event to Pod Ready condition (probe/dependency and scheduling interval).
+
+Each `run.sh` result directory also contains `pod-startup-phases.csv`, one raw timestamp row per Pod created during measurement. Where Kubernetes Events are emitted, it additionally records image-pull start/end and container-created timestamps. Event timestamps are operational Kubernetes records and can be delayed, aggregated, or unavailable on a particular cluster; retain the source `kubernetes-events.jsonl` and treat a missing phase value as missing rather than zero.
+
+See [STARTUP_METRICS.md](STARTUP_METRICS.md) for the exact source, calculation, precision, and interpretation of every startup ledger/report metric, including the distinction between image-pull operation duration and duration including waiting.
+
+To classify and summarize the agreed cold/warm image-pull observations across target rates, run:
+
+```bash
+python3 asset/scripts/summarize_image_pulls.py results > results/image-pull-summary.json
+```
+
+The first observed pull for each application image ID in each run is cold after the all-node image purge; later pulls of the same image in that run are warm. The script combines individual Pod pull-event durations for each strategy and cache state across all target rates, then reports the pooled median and percentile-bootstrap 95% interval. It also reports contributing run IDs, their target RPS values, and the Pod-event count.
+
+## Paper result hierarchy
+
+Present results in this order: (1) SLO-violation episode duration after the load spike, (2) startup phase breakdown and fresh-Pod Ready time, (3) autoscaler reaction and Pod provisioning as explanatory results, (4) mitigation effects, and (5) a compact steady-state parity table. Keep request/workflow latency and resource use in that final supporting subsection (or appendix if space is tight). State that steady-state parity is supported only after comparing repeated runs with the same rate, configuration, and warm application state. The generated report preserves all raw per-phase values but labels the steady-state group as supporting evidence and names the primary outcomes separately.
 
 The scale report defines `T0` as the first load marker emitted immediately before a phase's first POST. `T1` is the first observed HPA external metric value above its configured target when that metric was below target at phase start. `T2` is the collector-observed desired-replica increase, `T3` is the new pod's API creation timestamp, and `T4` is its Ready-condition transition timestamp. This gives `T1−T0` for metric reaction, `T2−T0` for replica decision, `T2−T1` for decision delay, `T4−T2` for pod provisioning, and `T4−T0` for total response. T1 is left unset when the HPA metric sample is unavailable or already above target at phase start. The collector watch receipt time is used for T1/T2, so their resolution is affected by API watch delivery and cluster clock synchronization. Use synchronized clocks on the k6 runner, cluster nodes, and API control plane.
 
@@ -156,3 +179,7 @@ kubectl version -o yaml > results/kubernetes-version.yaml
 kubectl get nodes -o wide > results/nodes.txt
 kubectl -n ecomm get scaledobjects,hpa,deployments -o yaml > results/scaling-configuration.yaml
 ```
+
+## Excluded runs
+
+Cross-run summaries must apply [`excluded_runs.txt`](excluded_runs.txt). GraalVM run `20261116T143630Z` is excluded from all aggregate calculations because it was identified as a flawed run. The exclusion reason is intentionally brief; the run directory has been removed from the active results set. The image-pull summary script applies this exclusion automatically.

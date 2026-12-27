@@ -12,6 +12,8 @@ RESULTS_ROOT="${RESULTS_ROOT:-${ROOT_DIR}/results}"
 SLO_P95_MS="${SLO_P95_MS:-500}"
 SLO_WINDOW_SECONDS="${SLO_WINDOW_SECONDS:-30}"
 SLO_MIN_REQUESTS="${SLO_MIN_REQUESTS:-30}"
+SLO_STABLE_WINDOWS="${SLO_STABLE_WINDOWS:-2}"
+SLO_START_PHASE="${SLO_START_PHASE:-}"
 BURST_RATE="${BURST_RATE:-15}"
 PEAK_RATE="${PEAK_RATE:-50}"
 TARGET_RPS="${TARGET_RPS:-}"
@@ -29,6 +31,7 @@ LOAD_TEST_USER_IDS="${LOAD_TEST_USER_IDS:-1,2,3,4,5,6,7,8,9,10,11,12}"
 LOAD_TEST_ITEM_IDS="${LOAD_TEST_ITEM_IDS:-1,2,3,4,5,6,7,8,9,10,11,12}"
 LOAD_TEST_ITEM_PRICES="${LOAD_TEST_ITEM_PRICES:-1:10,2:10,3:10,4:10,5:10,6:10,7:20,8:20,9:20,10:20,11:20,12:20}"
 METRICS_COLLECTOR_IMAGE="${METRICS_COLLECTOR_IMAGE:-}"
+METRICS_COLLECTOR_IMAGE_PREBUILT="${METRICS_COLLECTOR_IMAGE_PREBUILT:-0}"
 IMAGE_TAG="${IMAGE_TAG:-latest}"
 IMAGE_REPOSITORY_PREFIX="${IMAGE_REPOSITORY_PREFIX:-siddhesh1712}"
 
@@ -56,8 +59,10 @@ Options:
 
 Environment:
   METRICS_COLLECTOR_IMAGE  Registry image for non-Minikube/non-Kind clusters.
+  METRICS_COLLECTOR_IMAGE_PREBUILT=1  Use an already-pushed observer image; skip local build and push.
   BURST_RATE / PEAK_RATE   k6 phase rates (defaults: 15 and 50 iterations/s).
   TARGET_RPS               Run one target with a ramp profile instead of both burst phases.
+  SLO_START_PHASE          Anchor SLO windows at a named k6 phase, e.g. the spike phase.
   WARMUP_RATE              Single-target warm-up rate (default: 3 RPS).
   WARMUP_SECONDS           Single-target warm-up duration (default: 120).
   RAMP_UP_SECONDS          Single-target ramp duration (default: 300).
@@ -97,6 +102,83 @@ normalize_image_prefix() {
     docker.io/*) printf '%s' "${1#docker.io/}" ;;
     *) printf '%s' "$1" ;;
   esac
+}
+render_app_manifest() {
+  local manifest="$1"
+  local service="$2"
+  python3 - "$manifest" "$service" "$IMAGE_REPOSITORY_PREFIX/$service:$IMAGE_TAG" "${RUN_ID}-$$" <<'PY'
+import pathlib
+import sys
+
+path, service, image, run_id = sys.argv[1:]
+lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines(keepends=True)
+image_lines = [i for i, line in enumerate(lines) if line.lstrip().startswith("image:")]
+if len(image_lines) != 1:
+    raise SystemExit(f"Expected one image field in {path}; found {len(image_lines)}")
+index = image_lines[0]
+indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
+lines[index] = f"{indent}image: {image}\n"
+
+# A per-run template annotation forces exactly one rollout while the selected
+# image is already present in the manifest. This avoids briefly starting the
+# manifest's default :latest image before switching to IMAGE_TAG.
+label = f"        app: {service}\n"
+if lines.count(label) != 1:
+    raise SystemExit(f"Expected one pod-template app label for {service} in {path}")
+index = lines.index(label) + 1
+lines[index:index] = [
+    "      annotations:\n",
+    f"        ecomm.load-run: {run_id}\n",
+]
+sys.stdout.write("".join(lines))
+PY
+}
+reset_existing_app_deployments() {
+  local deployment app attempt remaining_pods remaining_hpas
+  log "Removing previous autoscaling and stopping existing application Pods."
+  kubectl -n "$NAMESPACE" delete -f "$ROOT_DIR/service-deployment/autoscaling.yml" --ignore-not-found=true --wait=true
+  for attempt in $(seq 1 300); do
+    remaining_hpas="$(kubectl -n "$NAMESPACE" get hpa -o json | python3 -c \
+      'import json,sys; targets={"coordinator-deployment", "order-deployment", "inventory-deployment", "payment-deployment"}; print(sum(h.get("spec", {}).get("scaleTargetRef", {}).get("name") in targets for h in json.load(sys.stdin).get("items", [])))')"
+    [[ "$remaining_hpas" == "0" ]] && break
+    sleep 1
+  done
+  [[ "$remaining_hpas" == "0" ]] || die \
+    "An HPA still targets an application Deployment after autoscaling removal; refusing to race it while resetting Pods."
+  for deployment in coordinator-deployment order-deployment inventory-deployment payment-deployment; do
+    if kubectl -n "$NAMESPACE" get deployment "$deployment" >/dev/null 2>&1; then
+      kubectl -n "$NAMESPACE" scale "deployment/$deployment" --replicas=0
+      kubectl -n "$NAMESPACE" rollout status "deployment/$deployment" --timeout=5m
+    fi
+  done
+  for app in coordinator order inventory payment; do
+    for attempt in $(seq 1 300); do
+      remaining_pods="$(kubectl -n "$NAMESPACE" get pods -l "app=$app" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')"
+      [[ -z "$remaining_pods" ]] && break
+      sleep 1
+    done
+    [[ -z "$remaining_pods" ]] || die \
+      "Existing $app Pods did not terminate within 5 minutes; refusing to mix them with this run's startup ledger."
+  done
+}
+verify_selected_app_images() {
+  local deployment service container expected actual
+  for deployment_service_container in \
+    coordinator-deployment:coordinator:coordinator \
+    order-deployment:order:order \
+    inventory-deployment:inventory:inventory \
+    payment-deployment:payment:payment; do
+    deployment="${deployment_service_container%%:*}"
+    service_container="${deployment_service_container#*:}"
+    service="${service_container%%:*}"
+    container="${service_container##*:}"
+    expected="$IMAGE_REPOSITORY_PREFIX/$service:$IMAGE_TAG"
+    actual="$(kubectl -n "$NAMESPACE" get "deployment/$deployment" -o json | python3 -c \
+      'import json,sys; d=json.load(sys.stdin); name=sys.argv[1]; print(next(c["image"] for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == name))' \
+      "$container")"
+    [[ "$actual" == "$expected" ]] || die \
+      "$deployment template image is '$actual'; expected selected image '$expected'."
+  done
 }
 
 if (( ! DEPLOY_ONLY )); then
@@ -223,8 +305,17 @@ require_command kubectl
 require_command python3
 require_command curl
 require_command sha256sum
+[[ "$METRICS_COLLECTOR_IMAGE_PREBUILT" == "0" || "$METRICS_COLLECTOR_IMAGE_PREBUILT" == "1" ]] || \
+  die "METRICS_COLLECTOR_IMAGE_PREBUILT must be 0 or 1."
+if [[ "$METRICS_COLLECTOR_IMAGE_PREBUILT" == "1" && -z "$METRICS_COLLECTOR_IMAGE" ]]; then
+  die "Set METRICS_COLLECTOR_IMAGE when METRICS_COLLECTOR_IMAGE_PREBUILT=1."
+fi
 if (( ! DEPLOY_ONLY )); then
-  require_command docker
+  if [[ "$METRICS_COLLECTOR_IMAGE_PREBUILT" != "1" ]]; then
+    require_command docker
+    docker info >/dev/null 2>&1 || die \
+      "Docker daemon is unavailable. Start Docker or set METRICS_COLLECTOR_IMAGE_PREBUILT=1 with an image already pushed to the registry."
+  fi
   require_command k6
 fi
 kubectl cluster-info >/dev/null 2>&1 || die "kubectl cannot reach the selected cluster. Check your kubeconfig/context."
@@ -251,6 +342,10 @@ kubectl get crd scaledobjects.keda.sh >/dev/null 2>&1 || die "KEDA's ScaledObjec
 if (( ! ASSUME_YES )); then
   read -r -p "Deploy/run the experiment against context '${CONTEXT}' in namespace '${NAMESPACE}'? [y/N] " answer
   [[ "$answer" == "y" || "$answer" == "Y" || "$answer" == "yes" || "$answer" == "YES" ]] || die "Cancelled. No resources were changed."
+fi
+
+if (( ! DEPLOY_ONLY )); then
+  mkdir -p "$RESULTS_DIR"
 fi
 
 if (( DEPLOY_STACK )); then
@@ -300,28 +395,71 @@ if (( DEPLOY_STACK )); then
   kubectl -n "$NAMESPACE" rollout status deployment/prometheus --timeout=5m
   kubectl -n "$NAMESPACE" rollout status deployment/kafka-exporter --timeout=5m
 
+  # Remove Pods left by the previous experiment before the observer begins.
+  # Otherwise its initial list/watch records prior Pods alongside this run's
+  # new selected-strategy Pods in pod-startup-phases.csv.
+  reset_existing_app_deployments
+
+  if (( ! DEPLOY_ONLY )); then
+    # Start lifecycle collection before creating application pods so the first
+    # image pulls and container events are observed, not only later scale-ups.
+    if [[ "$METRICS_COLLECTOR_IMAGE_PREBUILT" == "1" ]]; then
+      log "Using prebuilt metrics observer image: $METRICS_COLLECTOR_IMAGE"
+    else
+      if [[ -z "$METRICS_COLLECTOR_IMAGE" ]]; then
+        METRICS_COLLECTOR_IMAGE="load-metrics-collector:${RUN_ID}"
+      fi
+      log "Building metrics observer image: $METRICS_COLLECTOR_IMAGE"
+      docker build -f "$ROOT_DIR/asset/scripts/metrics-collector.Dockerfile" -t "$METRICS_COLLECTOR_IMAGE" "$ROOT_DIR"
+      if [[ "$CONTEXT" == *minikube* ]]; then
+        minikube image load "$METRICS_COLLECTOR_IMAGE"
+      elif [[ "$CONTEXT" == kind-* ]]; then
+        kind load docker-image "$METRICS_COLLECTOR_IMAGE"
+      else
+        docker push "$METRICS_COLLECTOR_IMAGE"
+      fi
+    fi
+
+    kubectl apply -f "$ROOT_DIR/asset/scripts/metrics-collector-rbac.yaml"
+    kubectl apply -f "$ROOT_DIR/asset/scripts/metrics-collector-deployment.yaml"
+    kubectl -n "$NAMESPACE" set image deployment/load-metrics-collector collector="$METRICS_COLLECTOR_IMAGE"
+    kubectl -n "$NAMESPACE" rollout status deployment/load-metrics-collector --timeout=3m
+    COLLECTOR_STARTED=1
+
+    COLLECTOR_POD=""
+    for attempt in $(seq 1 60); do
+      COLLECTOR_POD="$(kubectl -n "$NAMESPACE" get pods -l app=load-metrics-collector --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+      [[ -n "$COLLECTOR_POD" ]] && break
+      sleep 1
+    done
+    [[ -n "$COLLECTOR_POD" ]] || die "Metrics observer has no Running pod. Check kubectl -n $NAMESPACE get pods and describe the observer pod."
+    kubectl -n "$NAMESPACE" wait --for=condition=Ready "pod/$COLLECTOR_POD" --timeout=2m
+    kubectl -n "$NAMESPACE" logs -f "$COLLECTOR_POD" >"$RESULTS_DIR/kubernetes-events.jsonl" 2>"$RESULTS_DIR/collector-stderr.log" &
+    PIDS+=("$!")
+
+    for attempt in $(seq 1 30); do
+      [[ -s "$RESULTS_DIR/kubernetes-events.jsonl" ]] && break
+      sleep 1
+    done
+    [[ -s "$RESULTS_DIR/kubernetes-events.jsonl" ]] || die "Metrics observer has not emitted records; see $RESULTS_DIR/collector-stderr.log"
+  fi
+
   log "Applying the four application Deployments and Services."
-  # Remove the previous KEDA HPAs during the rollout so they do not compete
-  # with the controlled one-replica baseline for this experiment.
-  kubectl -n "$NAMESPACE" delete -f "$ROOT_DIR/service-deployment/autoscaling.yml" --ignore-not-found=true --wait=true
-  kubectl apply -n "$NAMESPACE" -f "$ROOT_DIR/service-deployment/coordinator-deployment.yml"
-  kubectl apply -n "$NAMESPACE" -f "$ROOT_DIR/service-deployment/order-deployment.yml"
-  kubectl apply -n "$NAMESPACE" -f "$ROOT_DIR/service-deployment/inventory-deployment.yml"
-  kubectl apply -n "$NAMESPACE" -f "$ROOT_DIR/service-deployment/payment-deployment.yml"
+  # Render each selected strategy tag into the manifest before creating pods.
+  # The unique template annotation forces a fresh rollout when the same strategy
+  # is run again, without first creating pods from the manifest's default :latest.
+  render_app_manifest "$ROOT_DIR/service-deployment/coordinator-deployment.yml" coordinator | \
+    kubectl apply -n "$NAMESPACE" -f -
+  render_app_manifest "$ROOT_DIR/service-deployment/order-deployment.yml" order | \
+    kubectl apply -n "$NAMESPACE" -f -
+  render_app_manifest "$ROOT_DIR/service-deployment/inventory-deployment.yml" inventory | \
+    kubectl apply -n "$NAMESPACE" -f -
+  render_app_manifest "$ROOT_DIR/service-deployment/payment-deployment.yml" payment | \
+    kubectl apply -n "$NAMESPACE" -f -
 
-  # Select the strategy-tagged images built and optionally pushed by
-  # scripts/build-images.sh. Defaults preserve the existing :latest workflow.
-  kubectl -n "$NAMESPACE" set image deployment/coordinator-deployment \
-    coordinator="$IMAGE_REPOSITORY_PREFIX/coordinator:$IMAGE_TAG"
-  kubectl -n "$NAMESPACE" set image deployment/order-deployment \
-    order="$IMAGE_REPOSITORY_PREFIX/order:$IMAGE_TAG"
-  kubectl -n "$NAMESPACE" set image deployment/inventory-deployment \
-    inventory="$IMAGE_REPOSITORY_PREFIX/inventory:$IMAGE_TAG"
-  kubectl -n "$NAMESPACE" set image deployment/payment-deployment \
-    payment="$IMAGE_REPOSITORY_PREFIX/payment:$IMAGE_TAG"
-
-  # Restarting forces imagePullPolicy: Always to fetch the selected images.
-  kubectl -n "$NAMESPACE" rollout restart deployment/coordinator-deployment deployment/order-deployment deployment/inventory-deployment deployment/payment-deployment
+  verify_selected_app_images
+  kubectl -n "$NAMESPACE" scale deployment/coordinator-deployment deployment/order-deployment \
+    deployment/inventory-deployment deployment/payment-deployment --replicas=1
 
   log "Waiting for application rollouts."
   kubectl -n "$NAMESPACE" rollout status deployment/coordinator-deployment --timeout=5m
@@ -330,7 +468,6 @@ if (( DEPLOY_STACK )); then
   kubectl -n "$NAMESPACE" rollout status deployment/payment-deployment --timeout=5m
 
   log "Applying KEDA autoscaling objects."
-  kubectl -n "$NAMESPACE" scale deployment/coordinator-deployment deployment/order-deployment deployment/inventory-deployment deployment/payment-deployment --replicas=1
   kubectl apply -n "$NAMESPACE" -f "$ROOT_DIR/service-deployment/autoscaling.yml"
 
   if (( DEPLOY_ONLY )); then
@@ -340,6 +477,7 @@ else
   log "Skipping deployment as requested."
   kubectl get namespace "$NAMESPACE" >/dev/null 2>&1 || die "Namespace '$NAMESPACE' does not exist."
   kubectl -n "$NAMESPACE" get deployment coordinator-deployment order-deployment inventory-deployment payment-deployment >/dev/null
+  verify_selected_app_images
 fi
 
 log "Waiting for application Deployments to be available before measurement."
@@ -373,31 +511,42 @@ mkdir -p "$RESULTS_DIR"
 log "Saving experiment artifacts to $RESULTS_DIR"
 log "Load profile: ${LOAD_PROFILE}; ${PREALLOCATED_VUS} preallocated VUs, ${HTTP_TIMEOUT_SECONDS}s request timeout."
 log "The single VU pool is sized as highest phase rate × request timeout × ${VU_SAFETY_FACTOR}; k6 will not allocate VUs dynamically."
-IMAGE_BUILD_METADATA="$ROOT_DIR/results/.last-image-build.txt"
 IMAGE_BUILD_STRATEGY="unknown"
 IMAGE_BUILD_MATCH="missing"
 IMAGE_BUILD_PUSHED="unknown"
+DEPLOY_REGISTRY_KEY="$(printf '%s' "$(normalize_image_prefix "$IMAGE_REPOSITORY_PREFIX")" | sha256sum | cut -c1-12)"
+IMAGE_BUILD_METADATA="$ROOT_DIR/results/image-build-metadata/${IMAGE_TAG}-${DEPLOY_REGISTRY_KEY}.txt"
+if [[ ! -f "$IMAGE_BUILD_METADATA" && -f "$ROOT_DIR/results/.last-image-build.txt" ]]; then
+  LEGACY_BUILD_METADATA="$ROOT_DIR/results/.last-image-build.txt"
+  LEGACY_IMAGE_REGISTRY="$(awk -F= '$1 == "image_registry" {sub(/^[^=]*=/, ""); print; exit}' "$LEGACY_BUILD_METADATA")"
+  LEGACY_IMAGE_TAG="$(awk -F= '$1 == "image_tag" {sub(/^[^=]*=/, ""); print; exit}' "$LEGACY_BUILD_METADATA")"
+  if [[ "$(normalize_image_prefix "$LEGACY_IMAGE_REGISTRY")" == "$(normalize_image_prefix "$IMAGE_REPOSITORY_PREFIX")" \
+      && "$LEGACY_IMAGE_TAG" == "$IMAGE_TAG" ]]; then
+    IMAGE_BUILD_METADATA="$LEGACY_BUILD_METADATA"
+  fi
+fi
 if [[ -f "$IMAGE_BUILD_METADATA" ]]; then
-  cp "$IMAGE_BUILD_METADATA" "$RESULTS_DIR/image-build-metadata.txt"
-  IMAGE_BUILD_STRATEGY="$(awk -F= '$1 == "strategy" {sub(/^[^=]*=/, ""); print; exit}' "$IMAGE_BUILD_METADATA")"
   BUILD_IMAGE_REGISTRY="$(awk -F= '$1 == "image_registry" {sub(/^[^=]*=/, ""); print; exit}' "$IMAGE_BUILD_METADATA")"
   BUILD_IMAGE_TAG="$(awk -F= '$1 == "image_tag" {sub(/^[^=]*=/, ""); print; exit}' "$IMAGE_BUILD_METADATA")"
-  IMAGE_BUILD_PUSHED="$(awk -F= '$1 == "pushed" {sub(/^[^=]*=/, ""); print; exit}' "$IMAGE_BUILD_METADATA")"
   if [[ "$(normalize_image_prefix "$BUILD_IMAGE_REGISTRY")" == "$(normalize_image_prefix "$IMAGE_REPOSITORY_PREFIX")" \
       && "$BUILD_IMAGE_TAG" == "$IMAGE_TAG" ]]; then
+    cp "$IMAGE_BUILD_METADATA" "$RESULTS_DIR/image-build-metadata.txt"
+    IMAGE_BUILD_STRATEGY="$(awk -F= '$1 == "strategy" {sub(/^[^=]*=/, ""); print; exit}' "$IMAGE_BUILD_METADATA")"
+    IMAGE_BUILD_PUSHED="$(awk -F= '$1 == "pushed" {sub(/^[^=]*=/, ""); print; exit}' "$IMAGE_BUILD_METADATA")"
     IMAGE_BUILD_MATCH="yes"
-  else
-    IMAGE_BUILD_MATCH="no"
-    log "WARNING: Last image build metadata does not match deployed prefix/tag (${IMAGE_REPOSITORY_PREFIX}:$IMAGE_TAG)."
   fi
-  if [[ "$IMAGE_BUILD_MATCH" == "yes" && "$IMAGE_BUILD_PUSHED" != "1" ]]; then
+fi
+if [[ "$IMAGE_BUILD_MATCH" == "yes" ]]; then
+  if [[ "$IMAGE_BUILD_PUSHED" != "1" ]]; then
     log "WARNING: The matching image build was not pushed. The deployments use imagePullPolicy=Always, so the cluster may run a different registry image."
   fi
 else
-  log "WARNING: No image build metadata found; this run will record the actual pod image IDs for later identification."
+  log "WARNING: No build metadata matches ${IMAGE_REPOSITORY_PREFIX}:$IMAGE_TAG; runtime image digest verification will be skipped."
 fi
 {
   printf 'run_id=%s\n' "$RUN_ID"
+  printf 'slo_p95_ms=%s\nslo_window_seconds=%s\nslo_min_requests=%s\nslo_stable_windows=%s\nslo_start_phase=%s\n' \
+    "$SLO_P95_MS" "$SLO_WINDOW_SECONDS" "$SLO_MIN_REQUESTS" "$SLO_STABLE_WINDOWS" "$SLO_START_PHASE"
   printf 'load_script_sha256=%s\n' "$(sha256sum "$ROOT_DIR/asset/scripts/load_testing.js" | awk '{print $1}')"
   printf 'k6_version=%s\n' "$(k6 version 2>&1 | head -n1)"
   printf 'profile_mode=%s\n' "$([[ -n "$TARGET_RPS" ]] && echo single_target || echo legacy)"
@@ -433,17 +582,22 @@ postgres_psql -d postgres --csv -v ON_ERROR_STOP=1 \
   -c "SELECT current_setting('max_connections')::int AS max_connections, count(*) FILTER (WHERE backend_type = 'client backend') AS client_connections FROM pg_stat_activity;" \
   >"$RESULTS_DIR/postgres-connections-before.csv"
 
-if [[ -z "$METRICS_COLLECTOR_IMAGE" ]]; then
-  METRICS_COLLECTOR_IMAGE="load-metrics-collector:${RUN_ID}"
-fi
-log "Building metrics observer image: $METRICS_COLLECTOR_IMAGE"
-docker build -f "$ROOT_DIR/asset/scripts/metrics-collector.Dockerfile" -t "$METRICS_COLLECTOR_IMAGE" "$ROOT_DIR"
-if [[ "$CONTEXT" == *minikube* ]]; then
-  minikube image load "$METRICS_COLLECTOR_IMAGE"
-elif [[ "$CONTEXT" == kind-* ]]; then
-  kind load docker-image "$METRICS_COLLECTOR_IMAGE"
+if (( ! COLLECTOR_STARTED )); then
+if [[ "$METRICS_COLLECTOR_IMAGE_PREBUILT" == "1" ]]; then
+  log "Using prebuilt metrics observer image: $METRICS_COLLECTOR_IMAGE"
 else
-  docker push "$METRICS_COLLECTOR_IMAGE"
+  if [[ -z "$METRICS_COLLECTOR_IMAGE" ]]; then
+    METRICS_COLLECTOR_IMAGE="load-metrics-collector:${RUN_ID}"
+  fi
+  log "Building metrics observer image: $METRICS_COLLECTOR_IMAGE"
+  docker build -f "$ROOT_DIR/asset/scripts/metrics-collector.Dockerfile" -t "$METRICS_COLLECTOR_IMAGE" "$ROOT_DIR"
+  if [[ "$CONTEXT" == *minikube* ]]; then
+    minikube image load "$METRICS_COLLECTOR_IMAGE"
+  elif [[ "$CONTEXT" == kind-* ]]; then
+    kind load docker-image "$METRICS_COLLECTOR_IMAGE"
+  else
+    docker push "$METRICS_COLLECTOR_IMAGE"
+  fi
 fi
 
 kubectl apply -f "$ROOT_DIR/asset/scripts/metrics-collector-rbac.yaml"
@@ -472,6 +626,7 @@ done
 if [[ ! -s "$RESULTS_DIR/kubernetes-events.jsonl" ]]; then
   echo "Metrics observer has not emitted any JSONL records; see $RESULTS_DIR/collector-stderr.log" >&2
   die "Stopping before k6 so the run cannot produce a report with missing Kubernetes metrics."
+fi
 fi
 start_postgres_connection_sampler
 start_node_resource_sampler
@@ -577,10 +732,14 @@ python3 "$ROOT_DIR/asset/scripts/analyze_load_test.py" \
   --node-resources "$RESULTS_DIR/node-resource-samples.csv" \
   --pod-resources "$RESULTS_DIR/pod-resource-samples.csv" \
   --pod-resource-errors "$RESULTS_DIR/pod-sampler-stderr.log" \
+  --pod-phase-ledger "$RESULTS_DIR/pod-startup-phases.csv" \
+  --image-build-metadata "$RESULTS_DIR/image-build-metadata.txt" \
   --output "$RESULTS_DIR/metrics-report.json" \
   --slo-p95-ms "$SLO_P95_MS" \
   --slo-window-seconds "$SLO_WINDOW_SECONDS" \
   --slo-min-requests "$SLO_MIN_REQUESTS" \
+  --slo-stable-windows "$SLO_STABLE_WINDOWS" \
+  --slo-start-phase "$SLO_START_PHASE" \
   --burst-rate "$BURST_RATE" \
   --peak-rate "$PEAK_RATE" \
   --target-rps "${TARGET_RPS:-0}" \
